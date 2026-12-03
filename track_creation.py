@@ -15,9 +15,12 @@ Fahrspurplanung"):
     4. Abschnitte unter 15 m (z. B. Eckstücke) werden weggelassen.
     5. Bei Abstand > 0 jede Spur parallel um diesen Abstand nach innen
        verschieben (Länge bleibt wie an der Feldgrenze).
-Mehrere Feldgrenzen eines Felds werden für die Außengrenze vereinigt. Wo zwei
-Feldgrenzen aneinander liegen, entsteht zusätzlich eine Spur entlang der
-gemeinsamen Grenze (bei Abstand > 0 je eine Spur in jeden Feldteil versetzt).
+Mehrere Feldgrenzen eines Felds werden für die Außengrenze vereinigt. Jede
+Grenzlinie im Inneren dieser Fläche - wo zwei Feldgrenzen aneinander liegen
+oder eine Feldgrenze in einer anderen liegt (z. B. ein Puffer) - ergibt
+zusätzlich genau eine Spur (bei Abstand > 0 je eine Spur zu beiden Seiten).
+Kanten, die zwei Feldgrenzen auf der Außengrenze gemeinsam haben, ergeben
+keine doppelten Spuren.
 """
 
 import math
@@ -331,32 +334,55 @@ def _single_polygons(geoms):
     return out
 
 
-def _shared_borders(geoms):
-    """Linien, an denen zwei Feldgrenzen eines Felds aneinander liegen."""
-    polys = _single_polygons(geoms)
-    cap, join = _styles()
+def _rings_as_lines(geom):
+    """Alle Ringe (Außenringe und Löcher) eines Polygons als Linien."""
     lines = []
-    for i in range(len(polys)):
-        ring_a = QgsGeometry.fromPolylineXY(polys[i][0])
-        for j in range(i + 1, len(polys)):
-            near_b = QgsGeometry.fromPolygonXY(polys[j]).buffer(SHARED_TOL_M, 8, cap, join, 5.0)
-            if not ring_a.boundingBox().intersects(near_b.boundingBox()):
-                continue
-            inter = ring_a.intersection(near_b)
-            if inter is None or inter.isEmpty() or QgsWkbTypes.geometryType(inter.wkbType()) != QgsWkbTypes.LineGeometry:
-                continue
-            merged = inter.mergeLines()
-            parts = merged.asMultiPolyline() if merged.isMultipart() else [merged.asPolyline()]
-            lines.extend(pl for pl in parts if len(pl) >= 2)
+    for poly in (geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]):
+        lines.extend(QgsGeometry.fromPolylineXY(r) for r in poly if len(r) >= 2)
+    return QgsGeometry.unaryUnion(lines) if lines else QgsGeometry()
+
+
+def _line_parts(geom):
+    if geom is None or geom.isEmpty() or QgsWkbTypes.geometryType(geom.wkbType()) != QgsWkbTypes.LineGeometry:
+        return []
+    merged = geom.mergeLines()
+    if merged is None or merged.isEmpty():
+        merged = geom
+    parts = merged.asMultiPolyline() if merged.isMultipart() else [merged.asPolyline()]
+    return [pl for pl in parts if len(pl) >= 2]
+
+
+def _inner_borders(geoms, merged):
+    """
+    Teile der Feldgrenzen, die im Inneren der gemeinsamen Fläche liegen:
+    gemeinsame Grenzen aneinander liegender Feldgrenzen ebenso wie die
+    Kante einer Feldgrenze, die in einer anderen liegt (z. B. ein Puffer
+    innerhalb des Felds). Was auf der Außengrenze liegt, bekommt dort schon
+    seine Spur; jede Linie wird nur einmal geliefert, auch wenn zwei
+    Feldgrenzen sie gemeinsam haben.
+    """
+    outer = _rings_as_lines(merged)
+    if outer.isEmpty():
+        return []
+    taken = outer.buffer(SHARED_TOL_M, 8)
+    lines = []
+    for poly in _single_polygons(geoms):
+        rest = QgsGeometry.fromPolylineXY(poly[0]).difference(taken)
+        parts = _line_parts(rest)
+        if not parts:
+            continue
+        lines.extend(parts)
+        taken = QgsGeometry.unaryUnion([taken] + [QgsGeometry.fromPolylineXY(pl).buffer(SHARED_TOL_M, 8)
+                                                  for pl in parts])
     return lines
 
 
 def tracks_for_boundaries(geoms_metric, offset_m=0.0, threshold=DEFAULT_ANGLE_DEG):
     """
     Spuren für ein Feld mit einer oder mehreren Feldgrenzen (metrisches KBS):
-    Spuren entlang der gemeinsamen Außengrenze und zusätzlich entlang der
-    Grenzen, an denen zwei Feldgrenzen aneinander liegen. Diese werden bei
-    Abstand > 0 auf beide Seiten versetzt (je eine Spur pro Feldteil).
+    Spuren entlang der gemeinsamen Außengrenze und zusätzlich entlang aller
+    Grenzlinien im Inneren (aneinander liegende oder ineinander liegende
+    Feldgrenzen). Diese werden bei Abstand > 0 auf beide Seiten versetzt.
     """
     geoms = [g for g in geoms_metric if g is not None and not g.isEmpty()]
     if not geoms:
@@ -366,7 +392,7 @@ def tracks_for_boundaries(geoms_metric, offset_m=0.0, threshold=DEFAULT_ANGLE_DE
     if not result or (len(geoms) < 2 and not geoms[0].isMultipart()):
         return result
     offset = float(offset_m or 0.0)
-    for line in _shared_borders(geoms):
+    for line in _inner_borders(geoms, merged):
         for seg in line_to_segments(line, threshold):
             if QgsGeometry.fromPolylineXY(seg).length() < MIN_TRACK_M:
                 continue

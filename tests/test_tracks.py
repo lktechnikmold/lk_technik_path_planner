@@ -90,6 +90,20 @@ class TestSegmentRules(PluginTestCase):
         self.assertIn(94, xs)
         self.assertIn(106, xs)
 
+    def test_boundary_inside_another(self):
+        # Feld mit Puffer: die zweite Feldgrenze liegt im Feld und teilt drei Seiten mit ihm
+        field = QgsGeometry.fromPolygonXY([P((0, 0), (300, 0), (300, 200), (0, 200), (0, 0))])
+        inner = QgsGeometry.fromPolygonXY([P((0, 0), (0, 190), (300, 190), (300, 0), (0, 0))])
+        for geoms in ([field, inner], [inner, field]):
+            tracks = tc.tracks_for_boundaries(geoms, 0)
+            ends = sorted(sorted((round(p.x()), round(p.y())) for p in (t[0], t[-1])) for t in tracks)
+            self.assertEqual(ends, sorted([[(0, 0), (300, 0)], [(300, 0), (300, 200)], [(0, 200), (300, 200)],
+                                           [(0, 0), (0, 200)], [(0, 190), (300, 190)]]),
+                             "Außenseiten einmal, Pufferkante dazu")
+        ys = sorted(round(t[0].y()) for t in tc.tracks_for_boundaries([field, inner], 6)
+                    if round(t[0].y()) == round(t[-1].y()))
+        self.assertEqual(ys, [6, 184, 194, 196], "Pufferkante zu beiden Seiten versetzt")
+
     def test_offset_keeps_length(self):
         ring = P((0, 0), (100, 0), (100, 50), (0, 50), (0, 0))
         poly = QgsGeometry.fromPolygonXY([ring])
